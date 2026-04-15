@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 import urllib.request
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, List, Tuple, Dict, Any
 
@@ -20,6 +20,13 @@ import cv2
 import mediapipe as mp
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
+
+sys.path.insert(0, str(Path(__file__).parent / "src"))
+from facemesh_app.harmonization_contract import (
+    HARMONIZATION_PROMPTS,
+    HARMONIZATION_SCHEMA_VERSION,
+    HARMONIZATION_TEST_CASE,
+)
 
 
 def safe_float(v, fallback=0.0):
@@ -44,39 +51,7 @@ HUD_BG = (20, 20, 20)
 HUD_BORDER = (230, 230, 230)
 HUD_TEXT = (245, 245, 245)
 
-# 8 prompts to capture
-PROMPTS = [
-    # Head movements (4)
-    {"name": "head-left", "instruction": "Turn your HEAD to the LEFT", "type": "head"},
-    {
-        "name": "head-right",
-        "instruction": "Turn your HEAD to the RIGHT",
-        "type": "head",
-    },
-    {"name": "head-up", "instruction": "Tilt your HEAD UP", "type": "head"},
-    {"name": "head-down", "instruction": "Tilt your HEAD DOWN", "type": "head"},
-    # Eye movements (4)
-    {
-        "name": "eye-left",
-        "instruction": "Look with your EYES to the LEFT (keep head still)",
-        "type": "eye",
-    },
-    {
-        "name": "eye-right",
-        "instruction": "Look with your EYES to the RIGHT (keep head still)",
-        "type": "eye",
-    },
-    {
-        "name": "eye-up",
-        "instruction": "Look with your EYES UP (keep head still)",
-        "type": "eye",
-    },
-    {
-        "name": "eye-down",
-        "instruction": "Look with your EYES DOWN (keep head still)",
-        "type": "eye",
-    },
-]
+PROMPTS = HARMONIZATION_PROMPTS
 
 
 def ensure_model():
@@ -349,9 +324,11 @@ class HarmonizationPoint:
 
     name: str
     instruction: str
-    movement_type: str  # 'head' or 'eye'
+    movement_type: str
+    movement_axis: str
+    movement_direction: str
     timestamp_ms: int
-    raw_result: Dict[str, Any]  # Serialized MediaPipe result
+    raw_result: Dict[str, Any]
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for JSON serialization."""
@@ -359,6 +336,8 @@ class HarmonizationPoint:
             "name": self.name,
             "instruction": self.instruction,
             "movementType": self.movement_type,
+            "movementAxis": self.movement_axis,
+            "movementDirection": self.movement_direction,
             "timestampMs": self.timestamp_ms,
             "rawResult": self.raw_result,
         }
@@ -528,6 +507,8 @@ class HarmonizationCapture:
                     name=prompt["name"],
                     instruction=prompt["instruction"],
                     movement_type=prompt["type"],
+                    movement_axis=prompt.get("axis", ""),
+                    movement_direction=prompt.get("direction", ""),
                     timestamp_ms=int(time.time() * 1000),
                     raw_result=raw_data,
                 )
@@ -589,9 +570,13 @@ class HarmonizationCapture:
             if self.captured_data:
                 combined_file = OUTPUT_DIR / "harmonization_combined.json"
                 combined_data = {
+                    "schemaVersion": HARMONIZATION_SCHEMA_VERSION,
+                    "suite": "harmonization",
                     "timestamp": int(time.time() * 1000),
                     "captureCount": len(self.captured_data),
                     "cameraInfo": self.camera_info,
+                    "prompts": PROMPTS,
+                    "testCase": HARMONIZATION_TEST_CASE,
                     "points": [p.to_dict() for p in self.captured_data],
                 }
 

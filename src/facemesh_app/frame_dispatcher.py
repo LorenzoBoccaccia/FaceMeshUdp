@@ -493,23 +493,34 @@ class FrameDispatcher:
                     viewing_distance_mm=viewing_distance_mm,
                     points=tuple(calib_points),
                 )
-                model = profile.fit()
-                profile_name = getattr(self.args, "calibration_profile", "") or "default"
-                print(f"Calibration saved to: {save_calibration(profile, profile_name)}", flush=True)
-                print(f"Calibration model: {model.describe()}", flush=True)
-                for point in calib_points:
-                    error = model.point_errors_px(point)
+                try:
+                    model = profile.fit()
+                except ValueError as exc:
+                    logger.error("Calibration fit failed: %s", exc)
                     print(
-                        f"  {point.name:>3s}: "
-                        + (
-                            "gaze misses the screen plane"
-                            if error is None
-                            else f"gaze {error[0]:+7.1f}, {error[1]:+7.1f} px from the eye target"
-                        ),
+                        f"Calibration fit failed ({exc}); nothing was saved.",
                         flush=True,
                     )
-                self.set_model(model)
-                self.start_operational()
+                else:
+                    profile_name = getattr(self.args, "calibration_profile", "") or "default"
+                    print(
+                        f"Calibration saved to: {save_calibration(profile, profile_name)}",
+                        flush=True,
+                    )
+                    print(f"Calibration model: {model.describe()}", flush=True)
+                    for point in calib_points:
+                        error = model.point_errors_px(point)
+                        print(
+                            f"  {point.name:>3s}: "
+                            + (
+                                "gaze misses the screen plane"
+                                if error is None
+                                else f"gaze {error[0]:+7.1f}, {error[1]:+7.1f} px from the eye target"
+                            ),
+                            flush=True,
+                        )
+                    self.set_model(model)
+                    self.start_operational()
             else:
                 print(
                     f"Calibration ended with {len(calib_points)}/9 points; nothing was saved.",

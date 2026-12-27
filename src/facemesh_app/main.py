@@ -5,6 +5,7 @@ Command-line entry point: track the face, calibrate the gaze and forward it to O
 
 import argparse
 import logging
+import math
 import os
 import sys
 from pathlib import Path
@@ -183,12 +184,14 @@ def parse_args():
         parser.error("--smooth must be 0 or a positive number of milliseconds")
     if args.smooth_reset is not None and not 0 <= args.smooth_reset < args.smooth:
         parser.error("--smooth-reset must be at least 0 and shorter than --smooth")
-    if args.smooth_threshold <= 0:
-        parser.error("--smooth-threshold must be a positive multiple of the eye noise")
-    if args.viewing_distance is not None and args.viewing_distance <= 0:
-        parser.error("--viewing-distance must be a positive number of centimetres")
-    if args.freetrack_multiplier <= 0:
-        parser.error("--freetrack-multiplier must be a positive factor")
+    if not (math.isfinite(args.smooth_threshold) and args.smooth_threshold > 0):
+        parser.error("--smooth-threshold must be a positive finite multiple of the eye noise")
+    if args.viewing_distance is not None and not (
+        math.isfinite(args.viewing_distance) and args.viewing_distance > 0
+    ):
+        parser.error("--viewing-distance must be a positive finite number of centimetres")
+    if not (math.isfinite(args.freetrack_multiplier) and args.freetrack_multiplier > 0):
+        parser.error("--freetrack-multiplier must be a positive finite factor")
     if args.freetrack and sys.platform != "win32":
         parser.error("--freetrack requires Windows")
     return args

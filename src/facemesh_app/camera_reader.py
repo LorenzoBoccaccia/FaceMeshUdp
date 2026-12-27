@@ -226,7 +226,7 @@ class CameraReader:
             )
             self._consecutive_failures = 0
 
-        return frame, int(time.time() * 1000)
+        return frame, time.monotonic_ns() // 1_000_000
 
     def release(self) -> None:
         """Release the camera resource."""

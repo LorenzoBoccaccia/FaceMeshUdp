@@ -18,7 +18,7 @@ from .facemesh_dao import FaceMeshEvent, clamp
 
 logger = logging.getLogger(__name__)
 
-CALIBRATION_MODEL_VERSION = 12
+CALIBRATION_MODEL_VERSION = 13
 DEFAULT_VIEWING_DISTANCE_MM = 1000.0
 REFERENCE_POINT = "C"
 POINT_NAMES = ("C", "T", "TL", "L", "BL", "B", "BR", "R", "TR")
@@ -43,7 +43,11 @@ def direction(angles_deg: Sequence[float]) -> np.ndarray:
 
 def angles(vector: np.ndarray) -> np.ndarray:
     """Yaw to the right and pitch up of a direction in right/up/back axes, in degrees."""
-    unit = vector / np.linalg.norm(vector)
+    arr = np.asarray(vector, dtype=float)
+    norm = float(np.linalg.norm(arr))
+    if not np.all(np.isfinite(arr)) or not math.isfinite(norm) or norm <= 1e-12:
+        raise ValueError("Direction vector must be finite and non-zero")
+    unit = arr / norm
     return np.degrees(
         [math.atan2(unit[0], -unit[2]), math.asin(clamp(unit[1], -1.0, 1.0))]
     )
@@ -51,14 +55,22 @@ def angles(vector: np.ndarray) -> np.ndarray:
 
 def has_gaze_inputs(event: Optional[FaceMeshEvent]) -> bool:
     """Whether a face measurement carries everything the gaze model needs."""
-    return (
-        event is not None
-        and event.has_face
-        and event.head_rotation is not None
-        and event.eye_position is not None
-        and event.combined_eye_gaze_yaw is not None
-        and event.combined_eye_gaze_pitch is not None
-        and event.eye_opening is not None
+    if (
+        event is None
+        or not event.has_face
+        or event.head_rotation is None
+        or event.eye_position is None
+        or event.combined_eye_gaze_yaw is None
+        or event.combined_eye_gaze_pitch is None
+        or event.eye_opening is None
+    ):
+        return False
+    return bool(
+        np.all(np.isfinite(event.head_rotation))
+        and np.all(np.isfinite(event.eye_position))
+        and math.isfinite(event.combined_eye_gaze_yaw)
+        and math.isfinite(event.combined_eye_gaze_pitch)
+        and math.isfinite(event.eye_opening)
     )
 
 
@@ -75,10 +87,17 @@ class Screen:
     def from_display(cls, display: Dict[str, Any]) -> Optional["Screen"]:
         width_mm = float(display.get("width_mm") or 0)
         height_mm = float(display.get("height_mm") or 0)
-        if width_mm <= 0 or height_mm <= 0:
+        if (
+            not math.isfinite(width_mm)
+            or not math.isfinite(height_mm)
+            or width_mm <= 0
+            or height_mm <= 0
+        ):
             return None
         width_px = int(display["width"])
         height_px = int(display["height"])
+        if width_px <= 0 or height_px <= 0:
+            return None
         return cls(width_px, height_px, width_px / width_mm, height_px / height_mm)
 
     def offset_mm(self, px: Sequence[float]) -> np.ndarray:
@@ -106,12 +125,22 @@ class Screen:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "Screen":
-        return cls(
-            int(data["widthPx"]),
-            int(data["heightPx"]),
-            float(data["pxPerMmX"]),
-            float(data["pxPerMmY"]),
-        )
+        width_px = int(data["widthPx"])
+        height_px = int(data["heightPx"])
+        px_per_mm_x = float(data["pxPerMmX"])
+        px_per_mm_y = float(data["pxPerMmY"])
+        if (
+            width_px <= 0
+            or height_px <= 0
+            or not math.isfinite(px_per_mm_x)
+            or not math.isfinite(px_per_mm_y)
+            or px_per_mm_x <= 0
+            or px_per_mm_y <= 0
+        ):
+            raise ValueError(
+                "Screen dimensions and pixel density must be finite and positive"
+            )
+        return cls(width_px, height_px, px_per_mm_x, px_per_mm_y)
 
 
 @dataclass(frozen=True)
@@ -137,19 +166,54 @@ class CalibrationPoint:
         events: Sequence[FaceMeshEvent],
     ) -> Optional["CalibrationPoint"]:
         """Robust summary of the open-eye frames captured for one target; None when none was usable."""
+        if not all(
+            math.isfinite(v)
+            for v in (
+                nose_target_px[0],
+                nose_target_px[1],
+                eye_target_px[0],
+                eye_target_px[1],
+            )
+        ):
+            return None
         measured = [event for event in events if has_gaze_inputs(event)]
         if not measured:
             return None
         typical_opening = float(np.median([e.eye_opening for e in measured]))
-        usable = [e for e in measured if e.eye_opening >= BLINK_OPENING_RATIO * typical_opening]
+        if not math.isfinite(typical_opening) or typical_opening <= 0:
+            return None
+        usable = [
+            e
+            for e in measured
+            if e.eye_opening >= BLINK_OPENING_RATIO * typical_opening and e.eye_opening > 0
+        ]
+        if not usable:
+            return None
         readings = np.array(
-            [[e.combined_eye_gaze_yaw, e.combined_eye_gaze_pitch] for e in usable]
+            [[e.combined_eye_gaze_yaw, e.combined_eye_gaze_pitch] for e in usable],
+            dtype=float,
         )
         raw_eye = np.median(readings, axis=0)
         spread = ROBUST_SD * np.median(np.abs(readings - raw_eye), axis=0)
         eye_position = np.median([e.eye_position for e in usable], axis=0)
-        u, _, vt = np.linalg.svd(np.mean([e.head_rotation for e in usable], axis=0))
+        mean_rotation = np.mean([e.head_rotation for e in usable], axis=0)
+        if not np.all(np.isfinite(mean_rotation)):
+            return None
+        try:
+            u, _, vt = np.linalg.svd(mean_rotation)
+        except np.linalg.LinAlgError:
+            return None
         rotation = u @ np.diag([1.0, 1.0, np.linalg.det(u @ vt)]) @ vt
+        eye_opening = float(np.median([e.eye_opening for e in usable]))
+        if (
+            not np.all(np.isfinite(raw_eye))
+            or not np.all(np.isfinite(spread))
+            or not np.all(np.isfinite(eye_position))
+            or not np.all(np.isfinite(rotation))
+            or not math.isfinite(eye_opening)
+            or eye_opening <= 0
+        ):
+            return None
         return cls(
             name=name,
             nose_target_px=(float(nose_target_px[0]), float(nose_target_px[1])),
@@ -157,7 +221,7 @@ class CalibrationPoint:
             raw_eye=(float(raw_eye[0]), float(raw_eye[1])),
             head_rotation=tuple(tuple(float(v) for v in row) for row in rotation),
             eye_position_mm=tuple(float(v) for v in eye_position),
-            eye_opening=float(np.median([e.eye_opening for e in usable])),
+            eye_opening=eye_opening,
             raw_eye_spread=(float(spread[0]), float(spread[1])),
             sample_count=len(usable),
         )
@@ -228,7 +292,7 @@ class Gaze:
 
 def _screen_axes(roll_deg: float, tilt_deg: float) -> np.ndarray:
     """Screen right/up/toward-viewer axes relative to the line of sight to the screen centre."""
-    return Rotation.from_euler("zx", [roll_deg, tilt_deg], degrees=True).as_matrix()
+    return Rotation.from_euler("ZX", [roll_deg, tilt_deg], degrees=True).as_matrix()
 
 
 @dataclass(frozen=True)
@@ -258,10 +322,12 @@ class GazeModel:
         return self.reference.rotation @ PERSON_AXES
 
     @cached_property
+    def _screen_axes_reference(self) -> np.ndarray:
+        return _screen_axes(self.screen_roll_deg, self.screen_tilt_deg)
+
+    @cached_property
     def _screen_axes_camera(self) -> np.ndarray:
-        return self._reference_axes @ _screen_axes(
-            self.screen_roll_deg, self.screen_tilt_deg
-        )
+        return self._reference_axes @ self._screen_axes_reference
 
     @cached_property
     def _screen_center_camera(self) -> np.ndarray:
@@ -279,12 +345,15 @@ class GazeModel:
         axes = self._screen_axes_camera
         local_origin = axes.T @ (origin - self._screen_center_camera)
         local_ray = axes.T @ ray
+        if not (np.all(np.isfinite(local_origin)) and np.all(np.isfinite(local_ray))):
+            return None
         if local_ray[2] >= -1e-9:
             return None
         travel = -local_origin[2] / local_ray[2]
-        if travel <= 0:
+        if not math.isfinite(travel) or travel <= 0:
             return None
-        return (local_origin + travel * local_ray)[:2]
+        offset = (local_origin + travel * local_ray)[:2]
+        return offset if np.all(np.isfinite(offset)) else None
 
     def _pixel(self, origin: np.ndarray, ray: np.ndarray) -> Optional[Tuple[float, float]]:
         offset = self._screen_offset(origin, ray)
@@ -294,17 +363,36 @@ class GazeModel:
         self, head_rotation: np.ndarray, eye_position: np.ndarray, raw_eye: np.ndarray
     ) -> Optional[Gaze]:
         """Gaze for one head pose and eye measurement; None when it does not reach the screen plane."""
+        if (
+            not np.all(np.isfinite(head_rotation))
+            or not np.all(np.isfinite(eye_position))
+            or not np.all(np.isfinite(raw_eye))
+        ):
+            return None
         head_axes = head_rotation @ PERSON_AXES
         eye = self.eye_angles(raw_eye)
+        if not np.all(np.isfinite(eye)):
+            return None
         offset = self._screen_offset(eye_position, head_axes @ direction(eye))
-        if offset is None:
+        if offset is None or not np.all(np.isfinite(offset)):
+            return None
+        target_ref = (
+            np.array([0.0, 0.0, -self.viewing_distance_mm])
+            + self._screen_axes_reference[:, :2] @ offset
+        )
+        if not np.all(np.isfinite(target_ref)) or float(np.linalg.norm(target_ref)) <= 1e-9:
+            return None
+        yaw, pitch = angles(target_ref)
+        if not (math.isfinite(yaw) and math.isfinite(pitch)):
             return None
         return Gaze(
-            yaw=math.degrees(math.atan2(offset[0], self.viewing_distance_mm)),
-            pitch=math.degrees(math.atan2(offset[1], self.viewing_distance_mm)),
+            yaw=float(yaw),
+            pitch=float(pitch),
             screen_px=self.screen.pixel(offset),
             head_screen_px=self._pixel(eye_position, head_axes @ direction((0.0, 0.0))),
-            eye_screen_px=self._pixel(eye_position, self._reference_axes @ direction(eye)),
+            eye_screen_px=self._pixel(
+                self.reference.position, self._reference_axes @ direction(eye)
+            ),
             eye_yaw=float(eye[0]),
             eye_pitch=float(eye[1]),
         )
@@ -370,8 +458,23 @@ def fit_gaze_model(
     missing = [name for name in POINT_NAMES if name not in by_name]
     if missing:
         raise ValueError(f"Calibration is missing targets: {', '.join(missing)}")
-    if viewing_distance_mm <= 0:
-        raise ValueError("Viewing distance must be positive")
+    if not math.isfinite(viewing_distance_mm) or viewing_distance_mm <= 0:
+        raise ValueError("Viewing distance must be finite and positive")
+
+    for point in points:
+        if (
+            not np.all(np.isfinite(point.rotation))
+            or not np.all(np.isfinite(point.position))
+            or not np.all(np.isfinite(point.raw))
+            or not np.all(np.isfinite(point.nose_target_px))
+            or not np.all(np.isfinite(point.eye_target_px))
+            or not np.all(np.isfinite(point.raw_eye_spread))
+            or not math.isfinite(point.eye_opening)
+            or point.eye_opening <= 0
+        ):
+            raise ValueError(
+                f"Calibration point '{point.name}' contains invalid non-finite data"
+            )
 
     reference = by_name[REFERENCE_POINT]
     reference_axes = reference.rotation @ PERSON_AXES
@@ -411,7 +514,32 @@ def fit_gaze_model(
         loss="soft_l1",
         f_scale=2.0,
     )
+    if not result.success or not np.all(np.isfinite(result.x)):
+        raise ValueError(f"Calibration fit failed to converge: {result.message}")
     final = residuals(result.x).reshape(-1, 2, 2)
+    if not np.all(np.isfinite(final)):
+        raise ValueError("Calibration fit produced non-finite residuals")
+    if abs(result.x[0]) >= limit - 1e-3 or abs(result.x[1]) >= limit - 1e-3:
+        logger.warning(
+            "Calibration screen angle reached optimization bound "
+            "(roll=%+.2f deg, tilt=%+.2f deg, limit=+/-%.1f deg)",
+            result.x[0],
+            result.x[1],
+            limit,
+        )
+    if result.jac is not None and result.jac.size > 0:
+        if not np.all(np.isfinite(result.jac)):
+            logger.warning("Calibration fit Jacobian contains non-finite values")
+        else:
+            sv = np.linalg.svd(result.jac, compute_uv=False)
+            if sv.size > 0 and (sv[-1] <= 1e-9 or sv[0] / sv[-1] > 1e3):
+                cond = float("inf") if sv[-1] <= 1e-9 else float(sv[0] / sv[-1])
+                logger.warning(
+                    "Calibration fit Jacobian is ill-conditioned "
+                    "(min_sv=%.3e, cond=%.3e)",
+                    sv[-1],
+                    cond,
+                )
     eye_matrix = result.x[2:6].reshape(2, 2)
     eye_noise = np.sqrt(eye_matrix**2 @ np.array(reference.raw_eye_spread) ** 2)
     return GazeModel(

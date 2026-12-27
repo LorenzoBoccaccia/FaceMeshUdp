@@ -6,6 +6,7 @@ weighted non-maximum suppression and a region grown around the strongest face.
 
 from __future__ import annotations
 
+import math
 from typing import Optional
 
 import cv2
@@ -75,7 +76,7 @@ class FaceDetector:
         anchors = self._anchors[candidates]
         centers = raw[:, 0:2] / INPUT_SIZE + anchors
         sizes = raw[:, 2:4] / INPUT_SIZE
-        valid = np.all(sizes >= 0.0, axis=1)
+        valid = np.all(np.isfinite(raw), axis=1) & np.all(sizes > 0.0, axis=1)
         if not np.any(valid):
             return None
         boxes = np.concatenate([centers - sizes / 2.0, centers + sizes / 2.0], axis=1)[valid]
@@ -86,8 +87,11 @@ class FaceDetector:
         scores = scores[candidates][valid]
         best = int(np.argmax(scores))
         weights = np.where(_iou(boxes, boxes[best]) > MIN_SUPPRESSION_IOU, scores, 0.0)
-        box = weights @ boxes / weights.sum()
-        points = np.tensordot(weights, keypoints, axes=1) / weights.sum()
+        total_weight = float(weights.sum())
+        if not (math.isfinite(total_weight) and total_weight > 0.0):
+            return None
+        box = weights @ boxes / total_weight
+        points = np.tensordot(weights, keypoints, axes=1) / total_weight
 
         corners = crop.to_image(
             np.array([[box[0], box[1]], [box[2], box[1]], [box[2], box[3]], [box[0], box[3]]])

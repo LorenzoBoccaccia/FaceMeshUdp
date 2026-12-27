@@ -33,22 +33,27 @@ class LandmarkSmoother:
 
     def reset(self) -> None:
         """Forget the face, so the next landmarks pass through unfiltered."""
-        self._last_time_ns = -1
+        self._last_time_ns: Optional[int] = None
         self._frequency = DEFAULT_FREQUENCY
         self._raw: Optional[np.ndarray] = None
         self._value: Optional[np.ndarray] = None
         self._velocity: Optional[np.ndarray] = None
 
     def smooth(self, landmarks: np.ndarray, timestamp_ms: int, image_size: ImageSize) -> np.ndarray:
-        """The landmarks after filtering, in the same normalized coordinates."""
+        """The landmarks after filtering, in the same normalized coordinates; unusable ones end the track."""
+        if not np.all(np.isfinite(landmarks)):
+            self.reset()
+            return landmarks
         to_pixels = np.array([image_size[0], image_size[1], image_size[0]], dtype=np.float64)
         pixels = landmarks * to_pixels
         extent = pixels[:, :2].max(axis=0) - pixels[:, :2].min(axis=0)
         face_scale = float(extent.sum()) / 2.0
         time_ns = int(timestamp_ms) * NS_PER_MS
-        if face_scale < MIN_FACE_SCALE or self._last_time_ns >= time_ns:
+        if face_scale < MIN_FACE_SCALE:
             return landmarks
-        if self._last_time_ns != 0 and time_ns != 0:
+        if self._last_time_ns is not None:
+            if time_ns <= self._last_time_ns:
+                return landmarks
             self._frequency = 1e9 / (time_ns - self._last_time_ns)
         self._last_time_ns = time_ns
 

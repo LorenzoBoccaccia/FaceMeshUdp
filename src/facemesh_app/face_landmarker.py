@@ -2,7 +2,8 @@
 
 Runs the networks of the MediaPipe face landmarker bundle (face_landmarker.task, Apache-2.0) with
 OpenCV, wired as MediaPipe's face landmarker graph does: the detector finds the face, then in a
-video each frame's landmarks place the crop for the next one.
+video each frame's landmarks place the crop for the next one. Unlike there, the landmarks are read
+from a view aimed at the face.
 """
 
 from __future__ import annotations
@@ -59,16 +60,18 @@ class FaceLandmarks:
 
     Landmarks are x and y normalized to the image width and height, z on the scale of x. The
     transform maps the canonical face to the camera frame in centimetres. Mesh edges join the
-    landmarks into the face surface.
+    landmarks into the face surface. The eye midpoint is the centre between the eye corners of the
+    canonical face, absent for a face stored without it.
     """
 
     landmarks: np.ndarray
     transform: Optional[np.ndarray]
     blendshapes: Optional[Dict[str, float]] = None
     mesh_edges: np.ndarray = field(default_factory=lambda: np.empty((0, 2), dtype=np.int64))
+    canonical_eye_midpoint: Optional[np.ndarray] = None
 
     def __post_init__(self):
-        for values in (self.landmarks, self.transform, self.mesh_edges):
+        for values in (self.landmarks, self.transform, self.mesh_edges, self.canonical_eye_midpoint):
             if values is not None:
                 values.setflags(write=False)
 
@@ -138,14 +141,17 @@ class FaceLandmarker:
             transform=self._geometry.pose(landmarks, image_size),
             blendshapes=self._blendshapes.scores(landmarks, image_size) if self._blendshapes else None,
             mesh_edges=self._geometry.mesh_edges,
+            canonical_eye_midpoint=self._geometry.eye_midpoint,
         )
 
     def _landmarks_in(self, image: np.ndarray, region: FaceRegion) -> Optional[np.ndarray]:
-        crop = region.crop(image, INPUT_SIZE, VALUE_RANGE, cv2.BORDER_REPLICATE)
+        crop = region.crop_face_on(image, INPUT_SIZE, VALUE_RANGE, cv2.BORDER_REPLICATE)
         self._landmarks_net.setInput(crop.blob)
         raw, presence_logit = self._landmarks_net.forward(list(LANDMARK_OUTPUTS))
         presence = 1.0 / (1.0 + np.exp(-float(presence_logit.reshape(-1)[0])))
         if not presence > MIN_PRESENCE:
             return None
         points = raw.reshape(NUM_LANDMARKS, 3).astype(np.float64) / INPUT_SIZE
+        if not np.all(np.isfinite(points)):
+            return None
         return np.column_stack([crop.to_image(points[:, :2]), points[:, 2] * crop.z_scale])

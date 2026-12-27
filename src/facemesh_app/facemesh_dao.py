@@ -10,7 +10,7 @@ from typing import Any, Optional, Dict, List, Tuple
 
 import numpy as np
 
-from .face_geometry import VERTICAL_FOV_DEG
+from .face_geometry import camera_points, face_anchor
 from .face_landmarker import FaceLandmarks
 
 logger = logging.getLogger(__name__)
@@ -84,7 +84,7 @@ class FaceMeshEvent:
         self.image_width = float(image_size[0])
         self.image_height = float(image_size[1])
         self.type = str(event_type)
-        self.ts = int(ts if ts is not None else time.time() * 1000)
+        self.ts = int(ts if ts is not None else time.monotonic_ns() // 1_000_000)
         self._cache: Dict[str, Any] = {}
 
     def _cache_get(self, key: str):
@@ -101,22 +101,37 @@ class FaceMeshEvent:
     @property
     def head_rotation(self) -> Optional[np.ndarray]:
         """Rotation from the face's own axes (x to its left, y up, z out of the face) to the camera frame."""
+        cached = self._cache_get("head_rotation")
+        if cached is not _CACHE_MISS:
+            return cached
         transform = self.transform_matrix
-        return transform[:3, :3] if transform is not None else None
+        if transform is None or not np.all(np.isfinite(transform)):
+            return self._cache_set("head_rotation", None)
+        u, _, vt = np.linalg.svd(transform[:3, :3])
+        rotation = u @ np.diag([1.0, 1.0, np.linalg.det(u @ vt)]) @ vt
+        return self._cache_set("head_rotation", rotation)
 
-    def _head_frame_xy(self, point: Optional[List[float]]) -> Optional[List[float]]:
-        """Landmark position on the face's own left-right and up-down axes, unaffected by head rotation."""
+    @property
+    def _head_frame_points(self) -> Optional[np.ndarray]:
+        """Landmarks on the face's own axes, unaffected by where the head is and how it is turned."""
+        cached = self._cache_get("head_frame_points")
+        if cached is not _CACHE_MISS:
+            return cached
         rotation = self.head_rotation
-        if point is None or rotation is None:
-            return None
-        camera = np.array(
-            [
-                point[0] * self.image_width,
-                -point[1] * self.image_height,
-                -point[2] * self.image_width,
-            ]
+        landmarks = self.landmarks
+        if rotation is None or landmarks is None or len(landmarks) == 0:
+            return self._cache_set("head_frame_points", None)
+        points = camera_points(
+            landmarks, face_anchor(landmarks), (self.image_width, self.image_height)
         )
-        return list(rotation.T[0:2] @ camera)
+        return self._cache_set("head_frame_points", points @ rotation if points is not None else None)
+
+    def _head_frame_xy(self, idx: int) -> Optional[List[float]]:
+        """Landmark position on the face's own left-right and up-down axes."""
+        points = self._head_frame_points
+        if points is None or not 0 <= idx < len(points):
+            return None
+        return [float(v) for v in points[idx, :2]]
 
     @property
     def has_face(self) -> bool:
@@ -223,34 +238,12 @@ class FaceMeshEvent:
         cached = self._cache_get("eye_position")
         if cached is not _CACHE_MISS:
             return cached
-        corners = [
-            self.landmark_xyz(idx)
-            for idx in (
-                LEFT_EYE_INNER_IDX,
-                LEFT_EYE_OUTER_IDX,
-                RIGHT_EYE_INNER_IDX,
-                RIGHT_EYE_OUTER_IDX,
-            )
-        ]
-        head_z_cm = self.raw_transform_z
-        if any(c is None for c in corners) or head_z_cm is None or head_z_cm >= 0:
+        transform = self.transform_matrix
+        midpoint = self.face.canonical_eye_midpoint if self.face is not None else None
+        if transform is None or midpoint is None or not np.all(np.isfinite(transform)):
             return self._cache_set("eye_position", None)
-        u = sum(c[0] for c in corners) / len(corners) * self.image_width
-        v = sum(c[1] for c in corners) / len(corners) * self.image_height
-        focal_px = (self.image_height / 2.0) / math.tan(
-            math.radians(VERTICAL_FOV_DEG / 2.0)
-        )
-        depth_mm = -head_z_cm * MM_PER_CM
-        return self._cache_set(
-            "eye_position",
-            np.array(
-                [
-                    (u - self.image_width / 2.0) * depth_mm / focal_px,
-                    -(v - self.image_height / 2.0) * depth_mm / focal_px,
-                    -depth_mm,
-                ]
-            ),
-        )
+        position = (transform[:3, :3] @ midpoint + transform[:3, 3]) * MM_PER_CM
+        return self._cache_set("eye_position", position if position[2] < 0.0 else None)
 
     @property
     def left_eye_key_points(self) -> List[List[float]]:
@@ -268,7 +261,7 @@ class FaceMeshEvent:
             (LEFT_EYE_UPPER_IDX, LEFT_EYE_LOWER_IDX, LEFT_EYE_OUTER_IDX, LEFT_EYE_INNER_IDX),
             (RIGHT_EYE_UPPER_IDX, RIGHT_EYE_LOWER_IDX, RIGHT_EYE_OUTER_IDX, RIGHT_EYE_INNER_IDX),
         ):
-            points = [self._head_frame_xy(self.landmark_xyz(idx)) for idx in (upper, lower, outer, inner)]
+            points = [self._head_frame_xy(idx) for idx in (upper, lower, outer, inner)]
             if any(p is None for p in points):
                 return None
             width = math.dist(points[2], points[3])
@@ -282,6 +275,14 @@ class FaceMeshEvent:
         return {
             "imageSize": [self.image_width, self.image_height],
             "transformMatrix": self.transform_matrix_as_flat(),
+            "faceAnchor": (
+                face_anchor(self.landmarks).tolist() if self.landmark_count else None
+            ),
+            "canonicalEyeMidpoint": (
+                self.face.canonical_eye_midpoint.tolist()
+                if self.face is not None and self.face.canonical_eye_midpoint is not None
+                else None
+            ),
             "landmarks": {
                 str(idx): self.landmark_xyz(idx)
                 for idx in (
@@ -310,13 +311,13 @@ class FaceMeshEvent:
 
     def _eye_gaze_raw_yaw_pitch(
         self,
-        iris_center_point: Optional[List[float]],
-        inner_canthus_point: Optional[List[float]],
-        outer_canthus_point: Optional[List[float]],
+        iris_center_idx: int,
+        inner_canthus_idx: int,
+        outer_canthus_idx: int,
     ) -> Optional[tuple[float, float]]:
-        iris_center_xy = self._head_frame_xy(iris_center_point)
-        inner_canthus_xy = self._head_frame_xy(inner_canthus_point)
-        outer_canthus_xy = self._head_frame_xy(outer_canthus_point)
+        iris_center_xy = self._head_frame_xy(iris_center_idx)
+        inner_canthus_xy = self._head_frame_xy(inner_canthus_idx)
+        outer_canthus_xy = self._head_frame_xy(outer_canthus_idx)
         if iris_center_xy is None or inner_canthus_xy is None or outer_canthus_xy is None:
             return None
 
@@ -335,8 +336,8 @@ class FaceMeshEvent:
             horizontal_position_from_inner / (eye_width * eye_width)
         ) - 0.5
 
-        nose_bridge_xy = self._head_frame_xy(self.landmark_xyz(NOSE_BRIDGE_IDX))
-        nose_base_xy = self._head_frame_xy(self.landmark_xyz(NOSE_BASE_IDX))
+        nose_bridge_xy = self._head_frame_xy(NOSE_BRIDGE_IDX)
+        nose_base_xy = self._head_frame_xy(NOSE_BASE_IDX)
 
         if (
             nose_bridge_xy is None
@@ -367,9 +368,9 @@ class FaceMeshEvent:
         if cached is not _CACHE_MISS:
             return cached
         value = self._eye_gaze_raw_yaw_pitch(
-            self.left_iris_center,
-            self.landmark_xyz(LEFT_EYE_INNER_IDX),
-            self.landmark_xyz(LEFT_EYE_OUTER_IDX),
+            LEFT_IRIS_CENTER_IDX,
+            LEFT_EYE_INNER_IDX,
+            LEFT_EYE_OUTER_IDX,
         )
         return self._cache_set("left_eye_raw_yaw_pitch", value)
 
@@ -378,9 +379,9 @@ class FaceMeshEvent:
         if cached is not _CACHE_MISS:
             return cached
         value = self._eye_gaze_raw_yaw_pitch(
-            self.right_iris_center,
-            self.landmark_xyz(RIGHT_EYE_INNER_IDX),
-            self.landmark_xyz(RIGHT_EYE_OUTER_IDX),
+            RIGHT_IRIS_CENTER_IDX,
+            RIGHT_EYE_INNER_IDX,
+            RIGHT_EYE_OUTER_IDX,
         )
         return self._cache_set("right_eye_raw_yaw_pitch", value)
 

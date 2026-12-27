@@ -1,8 +1,8 @@
 """Head pose in metric camera space, fitted from the face landmarks to the canonical face of the model bundle.
 
-Reproduces MediaPipe's face geometry pipeline (Apache-2.0): a perspective camera with a 63 degree
-vertical field of view, depth recovered by two scale estimates, and a weighted orthogonal
-Procrustes fit of the canonical face.
+Follows MediaPipe's face geometry pipeline (Apache-2.0) in its camera, a 63 degree vertical field of
+view, and in its canonical face and landmark weights, but measures landmark depth along the line of
+sight to the face, so that where the face stands in the image does not alter its orientation.
 """
 
 from __future__ import annotations
@@ -13,14 +13,14 @@ from typing import Dict, Iterator, List, Optional, Tuple
 
 import numpy as np
 
-from .face_region import ImageSize
+from .face_region import ImageSize, focal_length_px
 
-VERTICAL_FOV_DEG = 63.0
-NEAR_PLANE = 1.0
 MESH_LANDMARKS = 468
 VERTEX_SIZE = 5
 MIN_FACE_EXTENT = 1e-3
+MIN_SPREAD_RATIO = 1e-9
 FACE_LANDMARK_SOURCES = (0, 1)
+EYE_CORNER_LANDMARKS = (133, 33, 362, 263)
 
 WIRE_VARINT = 0
 WIRE_FIXED64 = 1
@@ -82,27 +82,67 @@ def _repeated_ints(wire: int, value) -> List[int]:
     return ints
 
 
-def _procrustes(source: np.ndarray, target: np.ndarray, sqrt_weights: np.ndarray) -> np.ndarray:
-    weighted_source = source * sqrt_weights
-    weighted_target = target * sqrt_weights
-    total_weight = float(np.sum(sqrt_weights * sqrt_weights))
-    center = np.sum(weighted_source * sqrt_weights, axis=1) / total_weight
-    centered = weighted_source - np.outer(center, sqrt_weights)
+def face_anchor(landmarks: np.ndarray) -> np.ndarray:
+    """Point of the face the landmark depths are measured about, in landmark coordinates."""
+    return landmarks[:MESH_LANDMARKS].mean(axis=0)
 
-    u, _, vt = np.linalg.svd(weighted_target @ centered.T)
-    if np.linalg.det(u) * np.linalg.det(vt) < 0.0:
-        u[:, 2] *= -1.0
-    rotation = u @ vt
-    scale = np.sum((rotation @ centered) * weighted_target) / np.sum(centered * weighted_source)
-    rotation_and_scale = scale * rotation
-    translation = (
-        np.sum((weighted_target - rotation_and_scale @ weighted_source) * sqrt_weights, axis=1)
-        / total_weight
-    )
-    transform = np.eye(4)
-    transform[:3, :3] = rotation_and_scale
-    transform[:3, 3] = translation
-    return transform
+
+def camera_points(
+    landmarks: np.ndarray, anchor: np.ndarray, image_size: ImageSize
+) -> Optional[np.ndarray]:
+    """Landmarks in the camera frame, as multiples of the distance to the anchor; None when unusable.
+
+    The landmark model is shown the face by a camera aimed at it, so its depth runs along the line of
+    sight to the face rather than along the optical axis of the real camera.
+    """
+    if not (np.all(np.isfinite(landmarks)) and np.all(np.isfinite(anchor))):
+        return None
+    width, height = image_size
+    focal = focal_length_px(image_size)
+
+    def rays(points: np.ndarray) -> np.ndarray:
+        return np.stack(
+            [
+                (points[..., 0] - 0.5) * width,
+                (0.5 - points[..., 1]) * height,
+                np.full(points.shape[:-1], -focal),
+            ],
+            axis=-1,
+        )
+
+    sight = rays(anchor)
+    distance = float(np.linalg.norm(sight))
+    directions = rays(landmarks)
+    along_sight = directions @ (sight / distance)
+    depth = 1.0 + (landmarks[:, 2] - anchor[2]) * width / distance
+    if not (np.all(along_sight > 0.0) and np.all(depth > 0.0)):
+        return None
+    return directions * (depth / along_sight)[:, np.newaxis]
+
+
+def _fit_similarity(
+    source: np.ndarray, target: np.ndarray, weights: np.ndarray
+) -> Optional[Tuple[np.ndarray, float, np.ndarray]]:
+    """Rotation, scale and translation best laying the source points on the target, or None when undetermined."""
+    total_weight = float(weights.sum())
+    if not (math.isfinite(total_weight) and total_weight > 0.0):
+        return None
+    source_center = weights @ source / total_weight
+    target_center = weights @ target / total_weight
+    centered_source = source - source_center
+    centered_target = target - target_center
+    energy = float(weights @ np.sum(centered_source * centered_source, axis=1))
+    covariance = (centered_target * weights[:, np.newaxis]).T @ centered_source
+    if not (math.isfinite(energy) and energy > 0.0 and np.all(np.isfinite(covariance))):
+        return None
+    u, spread, vt = np.linalg.svd(covariance)
+    if not spread[1] > MIN_SPREAD_RATIO * spread[0]:
+        return None
+    rotation = u @ np.diag([1.0, 1.0, np.linalg.det(u @ vt)]) @ vt
+    scale = float(np.sum(rotation * covariance)) / energy
+    if not (math.isfinite(scale) and scale > 0.0):
+        return None
+    return rotation, scale, target_center - scale * rotation @ source_center
 
 
 class FaceGeometry:
@@ -130,40 +170,29 @@ class FaceGeometry:
         if source not in FACE_LANDMARK_SOURCES:
             raise ValueError(f"geometry metadata expects input source {source}, not face landmarks")
 
-        self._canonical = np.array(vertices, dtype=np.float64).reshape(-1, VERTEX_SIZE)[:, :3].T
-        landmark_weights = np.zeros(self._canonical.shape[1])
+        self._canonical = np.array(vertices, dtype=np.float64).reshape(-1, VERTEX_SIZE)[:, :3]
+        self._weights = np.zeros(len(self._canonical))
         for landmark, weight in weights.items():
-            landmark_weights[landmark] = weight
-        self._sqrt_weights = np.sqrt(landmark_weights)
+            self._weights[landmark] = weight
+        self.eye_midpoint = self._canonical[list(EYE_CORNER_LANDMARKS)].mean(axis=0)
         triangles = np.array(indices, dtype=np.int64).reshape(-1, 3)
         edges = np.sort(np.concatenate([triangles[:, [0, 1]], triangles[:, [1, 2]], triangles[:, [2, 0]]]), axis=1)
         self.mesh_edges = np.unique(edges, axis=0)
 
     def pose(self, landmarks: np.ndarray, image_size: ImageSize) -> Optional[np.ndarray]:
         """Transform from the canonical face to the camera frame in centimetres, or None for a degenerate face."""
-        screen = landmarks[:MESH_LANDMARKS].T.astype(np.float64)
-        offsets = screen[:2] - screen[:2].mean(axis=1, keepdims=True)
-        if math.sqrt(float(np.max(np.sum(offsets * offsets, axis=0)))) <= MIN_FACE_EXTENT:
+        mesh = landmarks[:MESH_LANDMARKS].astype(np.float64)
+        points = camera_points(mesh, face_anchor(mesh), image_size)
+        if points is None:
             return None
-
-        height_at_near = 2.0 * NEAR_PLANE * math.tan(0.5 * math.radians(VERTICAL_FOV_DEG))
-        width_at_near = image_size[0] * height_at_near / image_size[1]
-        screen[1] = 1.0 - screen[1]
-        screen *= np.array([[width_at_near], [height_at_near], [width_at_near]])
-        screen[0] -= 0.5 * width_at_near
-        screen[1] -= 0.5 * height_at_near
-        depth_offset = float(screen[2].mean())
-
-        mirrored = screen * np.array([[1.0], [1.0], [-1.0]])
-        first_scale = self._scale(mirrored)
-        second_scale = self._scale(self._unproject(screen, depth_offset, first_scale))
-        metric = self._unproject(screen, depth_offset, first_scale * second_scale)
-        return _procrustes(self._canonical, metric, self._sqrt_weights)
-
-    def _scale(self, points: np.ndarray) -> float:
-        return float(np.linalg.norm(_procrustes(self._canonical, points, self._sqrt_weights)[:3, 0]))
-
-    @staticmethod
-    def _unproject(screen: np.ndarray, depth_offset: float, scale: float) -> np.ndarray:
-        depth = (screen[2] - depth_offset + NEAR_PLANE) / scale
-        return np.stack([screen[0] * depth / NEAR_PLANE, screen[1] * depth / NEAR_PLANE, -depth])
+        offsets = mesh[:, :2] - mesh[:, :2].mean(axis=0)
+        if float(np.max(np.linalg.norm(offsets, axis=1))) <= MIN_FACE_EXTENT:
+            return None
+        fit = _fit_similarity(self._canonical, points, self._weights)
+        if fit is None:
+            return None
+        rotation, scale, translation = fit
+        transform = np.eye(4)
+        transform[:3, :3] = rotation
+        transform[:3, 3] = translation / scale
+        return transform

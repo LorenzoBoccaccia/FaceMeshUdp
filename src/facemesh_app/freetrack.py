@@ -325,8 +325,8 @@ class FreeTrackForwardStep:
         """
         if interface not in INTERFACES:
             raise ValueError(f"Unknown FreeTrack interface '{interface}'")
-        if multiplier <= 0:
-            raise ValueError(f"FreeTrack multiplier must be positive, got {multiplier}")
+        if not (math.isfinite(multiplier) and multiplier > 0):
+            raise ValueError(f"FreeTrack multiplier must be a positive finite number, got {multiplier}")
         self.interface = interface
         self.multiplier = multiplier
         self.opentrack_dir = opentrack_dir
@@ -537,6 +537,8 @@ class FreeTrackForwardStep:
             gaze: Gaze direction to publish (optional)
         """
         if not self.enabled or gaze is None:
+            return
+        if not (math.isfinite(gaze.yaw) and math.isfinite(gaze.pitch)):
             return
 
         yaw = -math.radians(self._view_angle(gaze.yaw, MAX_VIEW_YAW_DEG))

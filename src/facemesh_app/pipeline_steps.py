@@ -21,8 +21,8 @@ from .facemesh_dao import MM_PER_CM, FaceMeshEvent
 logger = logging.getLogger(__name__)
 
 BLINK_RECOVERY_RATIO = 0.95
-EYE_OPENING_SETTLED = 0.005
-OPEN_WIDTH_FRAMES = 10
+EYE_OPENING_SETTLED_PER_SEC = 0.15
+OPEN_WIDTH_WINDOW_MS = 330
 
 
 class FaceMeshStep:
@@ -36,7 +36,7 @@ class FaceMeshStep:
 
     def __init__(self, face_landmarker: FaceLandmarker):
         self.face_landmarker = face_landmarker
-        self._last_timestamp_ms = -1
+        self._last_timestamp_ms: Optional[int] = None
 
     def receive_frame(
         self, frame, timestamp_ms: int, pixel_format: str = "bgr"
@@ -53,7 +53,7 @@ class FaceMeshStep:
                 frame_rgb = cv2.cvtColor(frame, code)
 
             ts = int(timestamp_ms)
-            if ts <= self._last_timestamp_ms:
+            if self._last_timestamp_ms is not None and ts <= self._last_timestamp_ms:
                 ts = self._last_timestamp_ms + 1
             self._last_timestamp_ms = ts
 
@@ -93,15 +93,17 @@ class BlinkRejectionStep:
     """Pipeline step: Withhold gaze while the eyelids close and reopen, when the iris reading is not gaze.
 
     A blink starts when the eye opening falls below the calibrated blink level and lasts until
-    the lid is back near its open width before the blink, or has stopped reopening, which
-    happens lower when the user looks down. The open width is the widest of the last open
-    frames, so the closing lid cannot lower it.
+    the lid is back near its open width before the blink, or, no longer below the blink level,
+    has stopped reopening, which happens lower when the user looks down. The open width is the
+    widest of the last open frames, so the closing lid cannot lower it. The lid is followed on
+    every frame its opening is read, so a gaze that leaves the screen plane cannot hide a blink.
     """
 
     def __init__(self):
         self._blinking = False
-        self._open_openings: Deque[float] = deque(maxlen=OPEN_WIDTH_FRAMES)
-        self._previous_opening: Optional[float] = None
+        self._open_openings: Deque[Tuple[int, float]] = deque()
+        self._previous: Optional[Tuple[int, float]] = None
+        self._blink_level: Optional[float] = None
 
     def receive_frame(
         self,
@@ -109,28 +111,45 @@ class BlinkRejectionStep:
         face_mesh_event: Optional[FaceMeshEvent],
         calibrated_event: Optional[CalibratedFaceAndGazeEvent],
     ) -> Optional[CalibratedFaceAndGazeEvent]:
-        """The calibrated event, or None while the user is blinking."""
-        if calibrated_event is None:
+        """The calibrated event, or None while the user is blinking or the eye opening cannot be judged."""
+        if calibrated_event is not None:
+            level = calibrated_event.model.blink_opening
+            if not math.isfinite(level):
+                return None
+            self._blink_level = level
+        opening = None if face_mesh_event is None else face_mesh_event.eye_opening
+        blink_level = self._blink_level
+        if blink_level is None or opening is None or not math.isfinite(opening):
             return None
-        opening = calibrated_event.face_mesh_event.eye_opening
-        blink_level = calibrated_event.model.blink_opening
-        previous = self._previous_opening
-        self._previous_opening = opening
+
+        ts = face_mesh_event.ts
+        previous = self._previous
+        self._previous = (ts, opening)
         if self._blinking:
-            reopened = bool(self._open_openings) and (
-                opening >= BLINK_RECOVERY_RATIO * max(self._open_openings)
+            reopened = (
+                bool(self._open_openings)
+                and opening >= blink_level
+                and opening
+                >= BLINK_RECOVERY_RATIO * max(entry[1] for entry in self._open_openings)
             )
+            dt_s = None if previous is None else (ts - previous[0]) / 1000.0
             settled = (
                 opening >= blink_level
-                and previous is not None
-                and opening - previous <= EYE_OPENING_SETTLED
+                and dt_s is not None
+                and dt_s > 0
+                and 0.0 <= (opening - previous[1]) / dt_s <= EYE_OPENING_SETTLED_PER_SEC
             )
             self._blinking = not (reopened or settled)
         elif opening < blink_level:
             self._blinking = True
-        else:
-            self._open_openings.append(opening)
-        return None if self._blinking else calibrated_event
+        if not self._blinking:
+            self._open_openings.append((ts, opening))
+            while (
+                len(self._open_openings) > 1
+                and self._open_openings[0][0] < ts - OPEN_WIDTH_WINDOW_MS
+            ):
+                self._open_openings.popleft()
+        return None if self._blinking or calibrated_event is None else calibrated_event
 
 
 @dataclass(frozen=True)
@@ -145,13 +164,15 @@ class GazeSmoothingStep:
     """Pipeline step: Steady the calibrated gaze with the mean of a trailing window of observed gaze.
 
     Movement within the threshold, measured against the calibrated eye noise, is treated as
-    fixation jitter and averaged away. When the gaze leaves the current fixation for good, the
-    earlier content of the window is kept only as its average, weighted as a short tail, and the
-    window refills with new frames: the view moves from where it is straight toward the new
-    fixation, without snapping and without turning back toward older fixations. Frames without a
-    gaze reading, such as blinks, do not age the window, so the view resumes where it stopped.
-    A held gaze settles exactly on its calibrated absolute direction within one window, so the
-    view centre cannot drift.
+    fixation jitter and averaged away. A reading that leaves the fixation waits outside the
+    window for a second reading to confirm the shift, so a single spurious reading never moves
+    the view. When the gaze leaves the current fixation for good, the earlier content of the
+    window is kept only as its average, weighted as a short tail, and the window refills with
+    new frames: the view moves from where it is straight toward the new fixation, without
+    snapping and without turning back toward older fixations. Frames without a gaze reading,
+    such as blinks, do not age the window, so the view resumes where it stopped. A held gaze
+    settles exactly on its calibrated absolute direction within one window, so the view centre
+    cannot drift.
     """
 
     def __init__(
@@ -189,10 +210,13 @@ class GazeSmoothingStep:
         if face_mesh_event is None:
             return 0
         previous, self._last_frame_ts = self._last_frame_ts, face_mesh_event.ts
-        return 0 if previous is None else face_mesh_event.ts - previous
+        return 0 if previous is None else max(0, face_mesh_event.ts - previous)
 
     def _trim(self) -> None:
-        while self._samples and self._samples[0][0] <= self._observed_ms - self.window_ms:
+        while (
+            len(self._samples) > 1
+            and self._samples[0][0] <= self._observed_ms - self.window_ms
+        ):
             self._samples.popleft()
 
     @staticmethod
@@ -203,14 +227,9 @@ class GazeSmoothingStep:
     def _distance(a, b, noise: Tuple[float, float]) -> float:
         return math.hypot((a[0] - b[0]) / noise[0], (a[1] - b[1]) / noise[1])
 
-    def _drop_candidate(self) -> None:
-        if (
-            self._candidate is not None
-            and self._samples
-            and self._samples[-1] is self._candidate
-        ):
-            self._samples.pop()
-        self._candidate = None
+    @staticmethod
+    def _usable_noise(noise: Tuple[float, float]) -> bool:
+        return all(math.isfinite(value) and value > 0 for value in noise)
 
     def _start_fixation(self, start: int) -> None:
         self._fixation_start = start
@@ -227,26 +246,25 @@ class GazeSmoothingStep:
 
     def _accept(self, sample: List[float], noise: Tuple[float, float]) -> None:
         fixation = self._gazes(
-            entry
-            for entry in self._samples
-            if entry[0] >= self._fixation_start and entry is not self._candidate
+            entry for entry in self._samples if entry[0] >= self._fixation_start
         )
         if not len(fixation):
-            self._drop_candidate()
+            self._candidate = None
             self._start_fixation(sample[0])
         else:
             gaze = sample[1:]
             off_fixation = self._distance(gaze, np.median(fixation, axis=0), noise)
             candidate = self._candidate
             if off_fixation <= self.reset_threshold_sigma:
-                self._drop_candidate()
+                self._candidate = None
             elif candidate is not None and self._distance(gaze, candidate[1:], noise) < off_fixation:
                 self._candidate = None
                 self._start_fixation(candidate[0])
+                self._samples.append(candidate)
                 self.jump_count += 1
             else:
-                self._drop_candidate()
                 self._candidate = sample
+                return
         self._samples.append(sample)
 
     def receive_frame(
@@ -263,25 +281,30 @@ class GazeSmoothingStep:
             calibrated_event: Calibrated face and gaze data (optional)
 
         Returns:
-            Mean gaze over the window, or None when the frame has no calibrated gaze
+            Mean gaze over the window, or None when the frame has no usable calibrated gaze
         """
         interval = self._frame_interval(face_mesh_event)
         if calibrated_event is None:
-            self._drop_candidate()
+            self._candidate = None
             return None
 
         yaw = calibrated_event.gaze.yaw
         pitch = calibrated_event.gaze.pitch
+        if not (math.isfinite(yaw) and math.isfinite(pitch)):
+            self._candidate = None
+            return None
 
         if self.window_ms <= 0:
             return GazeDirection(yaw=yaw, pitch=pitch)
 
         self._observed_ms += interval
         sample = [self._observed_ms, yaw, pitch]
-        if self.reset_window_ms is None:
+        noise = calibrated_event.model.eye_noise_deg
+        if self.reset_window_ms is None or not self._usable_noise(noise):
+            self._candidate = None
             self._samples.append(sample)
         else:
-            self._accept(sample, calibrated_event.model.eye_noise_deg)
+            self._accept(sample, noise)
         self._trim()
 
         mean_yaw, mean_pitch = self._gazes(self._samples).mean(axis=0)
@@ -291,7 +314,9 @@ class GazeSmoothingStep:
 class OpenTrackForwardStep:
     """Final pipeline step: Forward calibrated face and gaze data to opentrack's UDP tracker input.
 
-    It is disabled by default and can be enabled when opentrack is the consumer of the pose stream.
+    The pose is sent relative to the calibration reference pose, in its frame, so a constant
+    camera position or orientation never offsets the output. It is disabled by default and can
+    be enabled when opentrack is the consumer of the pose stream.
     """
 
     def __init__(
@@ -357,7 +382,7 @@ class OpenTrackForwardStep:
 
     def _serialize_event(
         self, event: CalibratedFaceAndGazeEvent, gaze: GazeDirection
-    ) -> bytes:
+    ) -> Optional[bytes]:
         """Serialize calibrated event to OpenTrack UDP payload.
 
         Args:
@@ -365,14 +390,34 @@ class OpenTrackForwardStep:
             gaze: Gaze direction to forward as yaw and pitch
 
         Returns:
-            Binary OpenTrack pose payload: eye position in centimetres to the user's right,
-            up and away from the camera, then yaw, pitch and roll in degrees
+            Binary OpenTrack pose payload: eye position relative to the reference pose, in
+            centimetres to its right, up and back, then yaw, pitch and roll in degrees in its
+            frame; None when any of the six is not a finite number
         """
         face_event = event.face_mesh_event
-        right, up, distance = PERSON_AXES.T @ face_event.eye_position / MM_PER_CM
-        return struct.pack(
-            "<6d", right, up, distance, gaze.yaw, gaze.pitch, face_event.roll or 0.0
-        )
+        reference_axes = event.model.reference.rotation @ PERSON_AXES
+        right, up, back = (
+            reference_axes.T @ (face_event.eye_position - event.model.reference.position)
+        ) / MM_PER_CM
+        rel_head = reference_axes.T @ face_event.head_rotation @ PERSON_AXES
+        forward = -rel_head[:, 2]
+        head_up = rel_head[:, 1]
+        level_right = np.cross(forward, np.array([0.0, 1.0, 0.0]))
+        norm = np.linalg.norm(level_right)
+        if not math.isfinite(norm):
+            return None
+        if norm > 1e-9:
+            level_right /= norm
+            level_up = np.cross(level_right, forward)
+            roll = math.degrees(
+                math.atan2(float(head_up @ level_right), float(head_up @ level_up))
+            )
+        else:
+            roll = 0.0
+        pose = (float(right), float(up), float(back), gaze.yaw, gaze.pitch, roll)
+        if not all(math.isfinite(value) for value in pose):
+            return None
+        return struct.pack("<6d", *pose)
 
     def receive_frame(
         self,
@@ -402,6 +447,9 @@ class OpenTrackForwardStep:
 
         try:
             message_bytes = self._serialize_event(calibrated_event, gaze)
+            if message_bytes is None:
+                logger.debug("Non-finite pose, skipping OpenTrack forward")
+                return
 
             self._socket.sendto(message_bytes, (self.host, self.port))
 
